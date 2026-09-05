@@ -14,8 +14,11 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	openai "github.com/openai/openai-go/v2"
 	"github.com/openai/openai-go/v2/option"
@@ -259,6 +262,113 @@ func (s *Session) messagesForAPI(jsonMode bool) []openai.ChatCompletionMessagePa
 	return msgs
 }
 
+var (
+	contextLimitPattern = regexp.MustCompile(`(?i)configured limit of\s+(\d+)\s+tokens`)
+	contextInputPattern = regexp.MustCompile(`(?i)messages resulted in\s+(\d+)\s+tokens`)
+)
+
+// contextLengthDetails extracts the values returned by the API for a request
+// that exceeded the input context. Keeping this based on the structured error
+// text also works with OpenAI-compatible endpoints that wrap the SDK error.
+func contextLengthDetails(err error) (limit, input int64, ok bool) {
+	if err == nil {
+		return 0, 0, false
+	}
+	message := err.Error()
+	limitMatch := contextLimitPattern.FindStringSubmatch(message)
+	inputMatch := contextInputPattern.FindStringSubmatch(message)
+	if len(limitMatch) != 2 || len(inputMatch) != 2 {
+		return 0, 0, false
+	}
+	limit, limitErr := strconv.ParseInt(limitMatch[1], 10, 64)
+	input, inputErr := strconv.ParseInt(inputMatch[1], 10, 64)
+	if limitErr != nil || inputErr != nil || limit <= 0 || input <= limit {
+		return 0, 0, false
+	}
+	return limit, input, true
+}
+
+func sessionTextBytes(s *Session) int {
+	total := len(s.System)
+	for _, turn := range s.Turns {
+		total += len(turn.Content)
+	}
+	return total
+}
+
+// truncateMiddleUTF8 keeps both the instruction-like beginning and the newest
+// content at the end. The result never splits an UTF-8 sequence.
+func truncateMiddleUTF8(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(text) <= maxBytes {
+		return text
+	}
+
+	const marker = "\n\n[... contexto anterior removido ...]\n\n"
+	if maxBytes <= len(marker)+2 {
+		cut := maxBytes
+		for cut > 0 && !utf8.ValidString(text[:cut]) {
+			cut--
+		}
+		return text[:cut]
+	}
+
+	contentBytes := maxBytes - len(marker)
+	headBytes := contentBytes / 3
+	tailBytes := contentBytes - headBytes
+	for headBytes > 0 && !utf8.ValidString(text[:headBytes]) {
+		headBytes--
+	}
+	tailStart := len(text) - tailBytes
+	for tailStart < len(text) && !utf8.ValidString(text[tailStart:]) {
+		tailStart++
+	}
+	return text[:headBytes] + marker + text[tailStart:]
+}
+
+// truncateSessionToBytes returns an API-only copy of the session. System
+// instructions are retained (capped at 25% for unusually large instructions),
+// then the newest conversation turns consume the remaining budget.
+func truncateSessionToBytes(source *Session, maxBytes int) (*Session, bool) {
+	copySession := &Session{System: source.System, Format: source.Format}
+	copySession.Turns = append([]Turn(nil), source.Turns...)
+	if maxBytes <= 0 || sessionTextBytes(copySession) <= maxBytes {
+		return copySession, false
+	}
+
+	systemBudget := maxBytes / 4
+	if len(copySession.System) <= systemBudget {
+		systemBudget = len(copySession.System)
+	}
+	copySession.System = truncateMiddleUTF8(copySession.System, systemBudget)
+	remaining := maxBytes - len(copySession.System)
+
+	keptReverse := make([]Turn, 0, len(copySession.Turns))
+	for i := len(copySession.Turns) - 1; i >= 0 && remaining > 0; i-- {
+		turn := copySession.Turns[i]
+		if len(turn.Content) > remaining {
+			turn.Content = truncateMiddleUTF8(turn.Content, remaining)
+		}
+		if turn.Content != "" {
+			keptReverse = append(keptReverse, turn)
+			remaining -= len(turn.Content)
+		}
+	}
+
+	copySession.Turns = make([]Turn, len(keptReverse))
+	for i := range keptReverse {
+		copySession.Turns[len(keptReverse)-1-i] = keptReverse[i]
+	}
+	// An assistant message without the user turn that led to it adds little
+	// useful context and can confuse the model.
+	if len(copySession.Turns) > 1 && copySession.Turns[0].Role == "assistant" {
+		copySession.Turns = copySession.Turns[1:]
+	}
+	return copySession, true
+}
+
 // ===================== Retry/Backoff =====================
 
 func withRetries(ctx context.Context, attempts int, fn func() error) error {
@@ -289,38 +399,60 @@ func streamOnce(ctx context.Context, client openai.Client, sess *Session,
 	model string, temp float64, maxTokens int64) (string, error) {
 
 	jsonMode := (strings.ToLower(sess.Format) == "json")
-	params := openai.ChatCompletionNewParams{
-		Model:    shared.ChatModel(model),
-		Messages: sess.messagesForAPI(jsonMode),
-	}
-	// Só envia se foi definido (>= 0). Alguns modelos não aceitam customização.
-	if temp >= 0 {
-		params.Temperature = openai.Float(temp)
-	}
-	if maxTokens > 0 {
-		params.MaxTokens = openai.Int(maxTokens)
-	}
-
-	stream := client.Chat.Completions.NewStreaming(ctx, params)
-	defer stream.Close()
-
-	var built strings.Builder
-	for stream.Next() {
-		chunk := stream.Current()
-		if len(chunk.Choices) == 0 {
-			continue
+	requestSession := sess
+	for contextAttempt := 0; contextAttempt < 3; contextAttempt++ {
+		params := openai.ChatCompletionNewParams{
+			Model:    shared.ChatModel(model),
+			Messages: requestSession.messagesForAPI(jsonMode),
 		}
-		delta := chunk.Choices[0].Delta.Content // NOTE: case-sensitive per SDK; see below correction.
-		if delta != "" {
-			built.WriteString(delta)
-			fmt.Print(delta)
+		// Só envia se foi definido (>= 0). Alguns modelos não aceitam customização.
+		if temp >= 0 {
+			params.Temperature = openai.Float(temp)
 		}
+		if maxTokens > 0 {
+			params.MaxTokens = openai.Int(maxTokens)
+		}
+
+		stream := client.Chat.Completions.NewStreaming(ctx, params)
+		var built strings.Builder
+		for stream.Next() {
+			chunk := stream.Current()
+			if len(chunk.Choices) == 0 {
+				continue
+			}
+			delta := chunk.Choices[0].Delta.Content
+			if delta != "" {
+				built.WriteString(delta)
+				fmt.Print(delta)
+			}
+		}
+		err := stream.Err()
+		_ = stream.Close()
+		if err == nil {
+			fmt.Println()
+			return built.String(), nil
+		}
+
+		limit, input, isContextError := contextLengthDetails(err)
+		if !isContextError || built.Len() > 0 {
+			return "", err
+		}
+
+		// The API supplied the exact token ratio. Convert that ratio to a text
+		// byte budget and leave 10% headroom for tokenization/message overhead.
+		currentBytes := sessionTextBytes(requestSession)
+		targetTokens := limit * 9 / 10
+		byteBudget := int(int64(currentBytes) * targetTokens / input)
+		trimmed, changed := truncateSessionToBytes(requestSession, byteBudget)
+		if !changed {
+			return "", err
+		}
+		fmt.Fprintf(os.Stderr,
+			"aviso: contexto excedeu o limite (%d/%d tokens); reduzindo o contexto enviado e tentando novamente\n",
+			input, limit)
+		requestSession = trimmed
 	}
-	fmt.Println()
-	if err := stream.Err(); err != nil {
-		return "", err
-	}
-	return built.String(), nil
+	return "", errors.New("não foi possível reduzir o contexto ao limite aceito pela API")
 }
 
 // ===================== Image Generation =====================

@@ -94,6 +94,11 @@ No REPL, rode:
 - `--repl` — entra no modo interativo.
 - `--no-context` — no REPL, não mantém histórico entre prompts.
 
+Se a API informar que `messages` excedeu o limite de contexto, o CLI reduz
+automaticamente apenas o contexto enviado e tenta novamente. A mensagem de
+sistema e os turnos mais recentes têm prioridade; entradas únicas muito grandes
+mantêm o começo e o fim do conteúdo. O transcript original não é alterado.
+
 Para ajuda rápida:
 
 ```bash
