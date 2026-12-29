@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -29,13 +31,13 @@ import (
 // ===================== Config & Profiles =====================
 
 type Profile struct {
-	Model     string  `yaml:"model"`
-	System    string  `yaml:"system"`
-	Temp      float64 `yaml:"temp"` // use valor < 0 para omitir
-	BaseURL   string  `yaml:"base_url"`
-	Proxy     string  `yaml:"proxy"`
-	Format    string  `yaml:"format"`     // text|markdown|json
-	MaxTokens int     `yaml:"max_tokens"` // 0 = omitido
+	Model     string   `yaml:"model"`
+	System    string   `yaml:"system"`
+	Temp      *float64 `yaml:"temp"` // ausente ou < 0 omite o campo (alguns modelos só aceitam o padrão)
+	BaseURL   string   `yaml:"base_url"`
+	Proxy     string   `yaml:"proxy"`
+	Format    string   `yaml:"format"`     // text|markdown|json
+	MaxTokens int      `yaml:"max_tokens"` // 0 = omitido
 }
 
 type Config struct {
@@ -112,7 +114,7 @@ func parseFlags() *Flags {
 		flag.PrintDefaults()
 	}
 	flag.StringVar(&f.APIKey, "api-key", "", "OpenAI API key (ou use OPENAI_API_KEY)")
-	flag.StringVar(&f.Model, "model", "gpt-5-mini", "modelo (ex: gpt-5, gpt-5-mini, gpt-4.1, gpt-4.1-mini)")
+	flag.StringVar(&f.Model, "model", "gpt-6.1-terra", "modelo (ex: gpt-6.1-terra, gpt-6-luna, gpt-4.1)")
 	flag.StringVar(&f.System, "system", "", "mensagem de sistema")
 	// -1 => não enviar 'temperature' (usa o default do modelo)
 	flag.Float64Var(&f.Temp, "temp", -1, "temperature (0-2). Omitido = default do modelo")
@@ -175,7 +177,7 @@ func readAllStdin() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-func ensureDir(p string) { _ = os.MkdirAll(p, 0o755) }
+func ensureDir(p string) { _ = os.MkdirAll(p, 0o700) }
 
 func randJitter(d time.Duration) time.Duration {
 	// Add 0-250ms jitter
@@ -371,6 +373,21 @@ func truncateSessionToBytes(source *Session, maxBytes int) (*Session, bool) {
 
 // ===================== Retry/Backoff =====================
 
+// isRetryable reports whether err is transient (rate limit, 5xx, network).
+// Cancellation and client errors (400, 401, 403, 404...) are never retried.
+func isRetryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var apiErr *openai.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusRequestTimeout ||
+			apiErr.StatusCode == http.StatusTooManyRequests ||
+			apiErr.StatusCode >= 500
+	}
+	return true // erros de rede/transporte
+}
+
 func withRetries(ctx context.Context, attempts int, fn func() error) error {
 	if attempts < 1 {
 		attempts = 1
@@ -378,12 +395,21 @@ func withRetries(ctx context.Context, attempts int, fn func() error) error {
 	var err error
 	backoff := 500 * time.Millisecond
 	for i := 0; i < attempts; i++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err = fn()
-		if err == nil {
-			return nil
+		if err == nil || !isRetryable(err) {
+			return err
 		}
 		if i < attempts-1 {
-			time.Sleep(randJitter(backoff))
+			timer := time.NewTimer(randJitter(backoff))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 			backoff *= 2
 			if backoff > 8*time.Second {
 				backoff = 8 * time.Second
@@ -410,7 +436,7 @@ func streamOnce(ctx context.Context, client openai.Client, sess *Session,
 			params.Temperature = openai.Float(temp)
 		}
 		if maxTokens > 0 {
-			params.MaxTokens = openai.Int(maxTokens)
+			params.MaxCompletionTokens = openai.Int(maxTokens)
 		}
 
 		stream := client.Chat.Completions.NewStreaming(ctx, params)
@@ -630,7 +656,7 @@ func imagePathsInsideDir(dir, format string, count int) ([]string, error) {
 	if dir == "" {
 		dir = "."
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	prefix := defaultImageBasename()
@@ -674,8 +700,14 @@ func ensureFileDirectory(path string) error {
 	if dir == "" || dir == "." || dir == string(os.PathSeparator) {
 		return nil
 	}
-	return os.MkdirAll(dir, 0o755)
+	return os.MkdirAll(dir, 0o700)
 }
+
+// maxImageDownloadBytes limita o tamanho de imagens baixadas por URL.
+const maxImageDownloadBytes = 50 << 20
+
+// maxAudioBytes limita o tamanho do áudio TTS recebido.
+const maxAudioBytes = 100 << 20
 
 func saveGeneratedImage(ctx context.Context, img openai.Image, path, proxy string, cache **http.Client) error {
 	if img.B64JSON != "" {
@@ -683,7 +715,7 @@ func saveGeneratedImage(ctx context.Context, img openai.Image, path, proxy strin
 		if err != nil {
 			return fmt.Errorf("falha ao decodificar imagem base64: %w", err)
 		}
-		return os.WriteFile(path, data, 0o644)
+		return os.WriteFile(path, data, 0o600)
 	}
 	if img.URL != "" {
 		client := *cache
@@ -708,11 +740,14 @@ func saveGeneratedImage(ctx context.Context, img openai.Image, path, proxy strin
 			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			return fmt.Errorf("download da imagem falhou (%s): %s", resp.Status, strings.TrimSpace(string(snippet)))
 		}
-		data, err := io.ReadAll(resp.Body)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageDownloadBytes+1))
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(path, data, 0o644)
+		if len(data) > maxImageDownloadBytes {
+			return fmt.Errorf("download da imagem excede o limite de %d bytes", maxImageDownloadBytes)
+		}
+		return os.WriteFile(path, data, 0o600)
 	}
 	return errors.New("imagem sem dados (nem base64 nem URL)")
 }
@@ -736,7 +771,7 @@ func prepareAudioOutputPath(out, format string) (string, string, error) {
 		if dir == "" {
 			dir = "."
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", "", err
 		}
 		return filepath.Join(dir, fmt.Sprintf("%s.%s", defaultAudioBasename(), format)), format, nil
@@ -744,7 +779,7 @@ func prepareAudioOutputPath(out, format string) (string, string, error) {
 
 	if info, err := os.Stat(out); err == nil {
 		if info.IsDir() {
-			if err := os.MkdirAll(out, 0o755); err != nil {
+			if err := os.MkdirAll(out, 0o700); err != nil {
 				return "", "", err
 			}
 			return filepath.Join(out, fmt.Sprintf("%s.%s", defaultAudioBasename(), format)), format, nil
@@ -823,12 +858,15 @@ func generateSpeech(ctx context.Context, client openai.Client, text string, flag
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAudioBytes+1))
 	if err != nil {
 		return err
 	}
+	if len(data) > maxAudioBytes {
+		return fmt.Errorf("áudio excede o limite de %d bytes", maxAudioBytes)
+	}
 
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	if err := os.WriteFile(target, data, 0o600); err != nil {
 		return err
 	}
 	fmt.Println("Áudio salvo em", target)
@@ -841,11 +879,12 @@ func historyPath() string { return filepath.Join(configDir(), "history.txt") }
 
 func saveHistory(lines ...string) {
 	ensureDir(configDir())
-	f, err := os.OpenFile(historyPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(historyPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
 	}
 	defer f.Close()
+	_ = f.Chmod(0o600) // aperta permissão de históricos criados antes
 	for _, l := range lines {
 		_, _ = f.WriteString(l + "\n")
 	}
@@ -865,7 +904,7 @@ func saveTranscript(path string, sess *Session) error {
 	for _, t := range sess.Turns {
 		b.WriteString(fmt.Sprintf("**%s**:\n\n%s\n\n", t.Role, t.Content))
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
+	return os.WriteFile(path, []byte(b.String()), 0o600)
 }
 
 // ===================== REPL =====================
@@ -995,14 +1034,10 @@ func main() {
 	// Resolve API key: flag > env > config
 	apiKey := strings.TrimSpace(flags.APIKey)
 	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("OPENAI_OPENAI_API_KEY")) // NOTE: typo? We'll correct to OPENAI_API_KEY below.
+		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	}
 	if apiKey == "" && cfg != nil {
 		apiKey = strings.TrimSpace(cfg.APIKey)
-	}
-	if apiKey == "" {
-		// fallback to correct var name
-		apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	}
 	if apiKey == "" {
 		fmt.Fprintln(os.Stderr, "defina OPENAI_API_KEY, config.yaml ou --api-key")
@@ -1024,9 +1059,13 @@ func main() {
 	}
 
 	// Merge: flags sobrescrevem profile
-	model := chooseNonEmpty(flags.Model, prof.Model, "gpt-5-mini")
+	model := chooseNonEmpty(flags.Model, prof.Model, "gpt-6.1-terra")
 	system := chooseNonEmpty(flags.System, prof.System, "")
-	temp := chooseTemp(flags.Temp, prof.Temp, -1) // -1 = omitir 'temperature'
+	profTemp := -1.0
+	if prof.Temp != nil {
+		profTemp = *prof.Temp
+	}
+	temp := chooseTemp(flags.Temp, profTemp, -1) // -1 = omitir 'temperature'
 	baseURL := chooseNonEmpty(flags.BaseURL, prof.BaseURL, "")
 	proxy := chooseNonEmpty(flags.Proxy, prof.Proxy, "")
 	format := chooseNonEmpty(flags.Format, prof.Format, "text")
@@ -1035,7 +1074,8 @@ func main() {
 	client, err := buildClient(apiKey, baseURL, proxy)
 	must(err)
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	sess := &Session{Format: strings.ToLower(format)}
 	sess.addSystem(system)
 

@@ -2,9 +2,8 @@ api_key: "YOUR_API_KEY"
 default: "dev"
 profiles:
   dev:
-    model: "gpt-5-mini"
+    model: "gpt-6.1-terra"
     system: "Você é um assistente útil. Responda de forma concisa."
-    temp: 0.0
     base_url: ""
     proxy: ""
     format: "text"

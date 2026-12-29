@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	openai "github.com/openai/openai-go/v2"
+	yaml "gopkg.in/yaml.v3"
 )
 
 func TestContextLengthDetails(t *testing.T) {
@@ -117,5 +120,41 @@ func TestStreamOnceRetriesWithReducedContext(t *testing.T) {
 	}
 	if requestSizes[1] >= requestSizes[0] {
 		t.Fatalf("second request was not reduced: %v", requestSizes)
+	}
+}
+
+func TestIsRetryable(t *testing.T) {
+	if isRetryable(context.Canceled) || isRetryable(nil) {
+		t.Fatal("cancelamento/nil não devem ser retentados")
+	}
+	if isRetryable(&openai.Error{StatusCode: 401}) || isRetryable(&openai.Error{StatusCode: 400}) {
+		t.Fatal("erros 4xx não devem ser retentados")
+	}
+	if !isRetryable(&openai.Error{StatusCode: 429}) || !isRetryable(&openai.Error{StatusCode: 503}) {
+		t.Fatal("429 e 5xx devem ser retentados")
+	}
+}
+
+func TestWithRetriesStopsOnPermanentError(t *testing.T) {
+	calls := 0
+	err := withRetries(context.Background(), 4, func() error {
+		calls++
+		return &openai.Error{StatusCode: 401}
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("esperava 1 chamada e erro, obteve %d (%v)", calls, err)
+	}
+}
+
+func TestProfileTempAbsentIsNil(t *testing.T) {
+	var cfg Config
+	if err := yaml.Unmarshal([]byte("profiles:\n  a:\n    model: m\n  b:\n    temp: 0.3\n"), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Profiles["a"].Temp != nil {
+		t.Fatal("temp ausente deveria ser nil")
+	}
+	if p := cfg.Profiles["b"].Temp; p == nil || *p != 0.3 {
+		t.Fatal("temp 0.3 não lido")
 	}
 }

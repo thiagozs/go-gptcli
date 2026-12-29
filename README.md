@@ -83,7 +83,7 @@ No REPL, rode:
 ## Flags principais
 
 - `--api-key` — fornece a chave da API (fallback: `OPENAI_API_KEY` ou `config.yaml`).
-- `--model` — modelo a usar (ex: `gpt-5-mini`, `gpt-4.1`).
+- `--model` — modelo a usar (ex: `gpt-6.1-terra`, `gpt-6-luna`, `gpt-4.1`).
 - `--system` — mensagem de sistema a ser incluída.
 - `--temp` — temperature (0-2). Valor negativo omite o campo e usa o default do modelo.
 - `--format` — `text|markdown|json`.
@@ -116,9 +116,8 @@ api_key: "sk-..."
 default: "dev"
 profiles:
     dev:
-        model: "gpt-5-mini"
+        model: "gpt-6.1-terra"
         system: "Você é um assistente útil."
-        temp: 0.0
         base_url: ""
         proxy: ""
         format: "text"
